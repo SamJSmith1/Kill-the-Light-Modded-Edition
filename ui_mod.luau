@@ -967,6 +967,14 @@ function UiMod.drawMenu(self: any, renderer: Renderer)
         drawSettingsPanel(self, renderer)
     elseif self.lobbySub == "root" then
         drawTextCentered(self.tMenu[1], renderer, w / 2, h * 0.21)
+        local titleLo, titleHi = self.tMenu[1]:bounds()
+        local suffixSize = math.floor(27 + math.sin(self.time * 2.8) * 7 + 0.5)
+        local suffix = makeText(self, "(MODDED EDITION)", suffixSize, Color.rgb(235, 210, 128))
+        local suffixLo, suffixHi = suffix:bounds()
+        local suffixWidth = suffixHi.x - suffixLo.x
+        local titleRight = w * 0.5 + (titleHi.x - titleLo.x) * 0.5
+        local suffixX = math.min(titleRight + suffixWidth * 0.5 + 20, w - suffixWidth * 0.5 - 20)
+        drawTextCentered(suffix, renderer, suffixX, h * 0.21 + 38)
         drawTextCentered(self.tMenu[2], renderer, w / 2, h * 0.33)
         drawTextCentered(self.tMenu[3], renderer, w / 2, h * 0.42)
         drawTextCentered(self.tMenu[4], renderer, w / 2, h * 0.48)
