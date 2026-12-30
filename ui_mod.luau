@@ -1,6 +1,6 @@
 -- HUD, Lobby/Menu, Jumpscare/Death, Victory & Pause UI screens
 
-local UiMod: any = {}
+local UiMod = {}
 local OPS: any = {}
 
 function UiMod.bind(ops: any)
@@ -45,6 +45,51 @@ local btnBorderRed = Paint.with({ color = Color.rgb(210, 65, 52), style = 'fill'
 local sliderTrackFill = Paint.with({ color = Color.rgba(34, 36, 42, 245), style = 'fill' })
 local sliderValFill = Paint.with({ color = Color.rgb(195, 178, 125), style = 'fill' })
 local sliderKnobFill = Paint.with({ color = Color.rgb(235, 226, 195), style = 'fill' })
+local glitchRedPaint = Paint.with({ color = Color.rgb(210, 18, 30), style = 'fill' })
+local glitchCyanPaint = Paint.with({ color = Color.rgb(26, 160, 180), style = 'fill' })
+local glitchBlackPaint = Paint.with({ color = Color.rgb(0, 0, 0), style = 'fill' })
+
+function UiMod.drawSecretEvent(self: any, renderer: Renderer)
+    OPS.drawScene(self, renderer)
+    local w, h = self.size.x, self.size.y
+    local rect, makeText, drawTextCentered = OPS.rect, OPS.makeText, OPS.drawTextCentered
+    local t = self.secretEventT or 0
+    if self.secretEventCrashed then
+        renderer:save()
+        rect(self.blackRect, 0, 0, w, h)
+        renderer:drawPath(self.blackRect, glitchBlackPaint)
+        for i = 0, 8 do
+            local y = ((i * 83 + math.floor(t * 27) * 19) % math.max(1, h))
+            rect(self.rect, 0, y, w, 2 + (i % 3))
+            renderer:modulateOpacity(0.35 + 0.45 * math.abs(math.sin(t * 17 + i)))
+            renderer:drawPath(self.rect, glitchRedPaint)
+        end
+        renderer:modulateOpacity(1)
+        drawTextCentered(makeText(self, "SIMULATED CRASH", 52, Color.rgb(240, 46, 52)), renderer, w * 0.5, h * 0.44)
+        drawTextCentered(makeText(self, "SESSION HALTED — RETURNING TO TITLE", 24, Color.rgb(195, 190, 185)), renderer, w * 0.5, h * 0.54)
+        renderer:restore()
+        return
+    end
+    renderer:save()
+    rect(self.blackRect, 0, 0, w, h)
+    renderer:modulateOpacity(0.12 + 0.10 * math.abs(math.sin(t * 38)))
+    renderer:drawPath(self.blackRect, glitchRedPaint)
+    local frame = math.floor(t * 60)
+    for i = 0, 17 do
+        local y = (i * 71 + frame * (17 + (i % 5) * 7)) % math.max(1, h)
+        local x = math.sin(i * 7.3 + t * 31) * w * 0.12
+        local width = w * (0.18 + 0.20 * math.abs(math.sin(i * 2.1 + t * 13)))
+        local height = 2 + ((i + frame) % 8)
+        rect(self.rect, x, y, width, height)
+        renderer:modulateOpacity(0.22 + 0.45 * math.abs(math.sin(t * 47 + i)))
+        renderer:drawPath(self.rect, if i % 3 == 0 then glitchCyanPaint else glitchRedPaint)
+    end
+    renderer:modulateOpacity(1)
+    local labelY = h * 0.86
+    drawTextCentered(makeText(self, "SIGNAL DESYNC", 30, Color.rgb(255, 40, 54)), renderer, w * 0.5 - 3, labelY)
+    drawTextCentered(makeText(self, "SIGNAL DESYNC", 30, Color.rgb(65, 195, 220)), renderer, w * 0.5 + 3, labelY)
+    renderer:restore()
+end
 
 function UiMod.drawPlay(self: any, renderer: Renderer)
     local drawScene, dist2, rect = OPS.drawScene, OPS.dist2, OPS.rect
@@ -193,6 +238,16 @@ function UiMod.drawPlay(self: any, renderer: Renderer)
         end
     end
     if self.devMode then
+        local adminText = string.format(
+            "ADMIN [N] NEXT [1-4] STAGE [5] CURE [6] SEC [7] EXIT [8] EVENT [H] GOD:%s [B] RES:%s [M] FREEZE:%s",
+            if self.devGodMode then "ON" else "OFF",
+            if self.devInfiniteResources then "ON" else "OFF",
+            if self.devFreezeMonsters then "ON" else "OFF"
+        )
+        if self.tDevKey ~= adminText then
+            self.tDev = makeText(self, adminText, 18, Color.rgb(235, 190, 90))
+            self.tDevKey = adminText
+        end
         drawTextRight(self.tDev, renderer, w - 26, 20)
     end
     if self.netWarnT > 0 and self.netWarnText ~= "" then
@@ -832,6 +887,14 @@ local function drawModifiersPanel(self: any, renderer: Renderer)
     drawMenuButtons(self, renderer)
 end
 
+local function formatRoster(roster: { string }, sep: string): string
+    if #roster <= 4 then
+        return table.concat(roster, sep)
+    end
+    local shown = { roster[1], roster[2], roster[3], roster[4] }
+    return table.concat(shown, sep) .. string.format("%s+%d MORE", sep, #roster - 4)
+end
+
 -- the title: slow orbiting camera over dark maze, or live confined 3D Co-op staging lobby
 function UiMod.drawMenu(self: any, renderer: Renderer)
     local drawScene, rect, makeText, drawTextCentered = OPS.drawScene, OPS.rect, OPS.makeText, OPS.drawTextCentered
@@ -881,14 +944,14 @@ function UiMod.drawMenu(self: any, renderer: Renderer)
         local hostRoomLabel = if isSteam then ("STEAM LOBBY: " .. self.netRoom) elseif isLanHost then ("LAN LOBBY: " .. self.netRoom) else ("JOIN CODE: " .. self.netRoom)
         local statusTxt = if self.lobbySub == "host" then
             (if self.netStatus == "connected"
-                then string.format("%s   |   %d/4 IN LOBBY: %s", hostRoomLabel, OPS.netCount(self), table.concat(roster, ", "))
+                then string.format("%s   |   %d/30 IN LOBBY: %s", hostRoomLabel, OPS.netCount(self), formatRoster(roster, ", "))
                 elseif not netOk
                 then string.format("STAGING LOBBY (%s)   |   OFFLINE PREVIEW (OPEN IN BROWSER FOR CO-OP)", myNm)
                 elseif string.sub(self.netStatus, 1, 3) == "err"
                 then string.format("%s   |   RELAY ERROR (%s) — TRY AGAIN", hostRoomLabel, self.netStatus)
-                else string.format("%s   |   WAITING (%d/4)   |   %s", hostRoomLabel, OPS.netCount(self), table.concat(roster, ", ")))
+                else string.format("%s   |   WAITING (%d/30)   |   %s", hostRoomLabel, OPS.netCount(self), formatRoster(roster, ", ")))
         else
-            string.format("%s   |   CONNECTED (%d/4): %s   |   WAITING FOR HOST TO START", if isLanHost then ("LAN LOBBY: " .. self.netRoom) else ("ROOM: " .. self.netRoom), OPS.netCount(self), table.concat(roster, ", "))
+            string.format("%s   |   CONNECTED (%d/30): %s   |   WAITING FOR HOST TO START", if isLanHost then ("LAN LOBBY: " .. self.netRoom) else ("ROOM: " .. self.netRoom), OPS.netCount(self), formatRoster(roster, ", "))
         drawTextCentered(makeText(self, statusTxt, 21, headCol), renderer, w * 0.5, 26)
         if not lobbyCoop.Lobby.lookLock then
             drawMenuButtons(self, renderer)
@@ -967,14 +1030,6 @@ function UiMod.drawMenu(self: any, renderer: Renderer)
         drawSettingsPanel(self, renderer)
     elseif self.lobbySub == "root" then
         drawTextCentered(self.tMenu[1], renderer, w / 2, h * 0.21)
-        local titleLo, titleHi = self.tMenu[1]:bounds()
-        local suffixSize = math.floor(27 + math.sin(self.time * 2.8) * 7 + 0.5)
-        local suffix = makeText(self, "(MODDED EDITION)", suffixSize, Color.rgb(235, 210, 128))
-        local suffixLo, suffixHi = suffix:bounds()
-        local suffixWidth = suffixHi.x - suffixLo.x
-        local titleRight = w * 0.5 + (titleHi.x - titleLo.x) * 0.5
-        local suffixX = math.min(titleRight + suffixWidth * 0.5 + 20, w - suffixWidth * 0.5 - 20)
-        drawTextCentered(suffix, renderer, suffixX, h * 0.21 + 38)
         drawTextCentered(self.tMenu[2], renderer, w / 2, h * 0.33)
         drawTextCentered(self.tMenu[3], renderer, w / 2, h * 0.42)
         drawTextCentered(self.tMenu[4], renderer, w / 2, h * 0.48)
@@ -1029,13 +1084,13 @@ function UiMod.drawMenu(self: any, renderer: Renderer)
         if self.lobbySub == "host" then
             lineA = "JOIN CODE:   " .. self.netRoom
             if self.netStatus == "connected" then
-                lineB = "PARTNER CONNECTED! (" .. tostring(OPS.netCount(self)) .. "/4 PLAYERS)"
+                lineB = "PARTNER CONNECTED! (" .. tostring(OPS.netCount(self)) .. "/30 PLAYERS)"
             elseif string.sub(self.netStatus, 1, 3) == "err" then
                 lineB = "CONNECTION FAILED (" .. self.netStatus .. ") — TRY AGAIN"
             elseif not netOk then
                 lineB = "HOSTING OFFLINE (OPEN ON GITHUB PAGES FOR P2P JOIN CODE)"
             else
-                lineB = "WAITING FOR PARTNERS (1/4  " .. self.netStatus .. ")..."
+                lineB = "WAITING FOR PARTNERS (1/30  " .. self.netStatus .. ")..."
             end
             drawTextCentered(makeText(self, lineA, 38, Color.rgb(235, 220, 150)), renderer, w * 0.5 - 75, h * 0.49)
         else
@@ -1067,7 +1122,7 @@ function UiMod.drawMenu(self: any, renderer: Renderer)
                 roster[#roster + 1] = string.format("%s (%s)", rn, names[rpSid] or "REMY")
             end
         end
-        drawTextCentered(makeText(self, table.concat(roster, "   |   "), 20, Color.rgb(172, 168, 156)), renderer, w / 2, h * 0.635)
+        drawTextCentered(makeText(self, formatRoster(roster, "   |   "), 20, Color.rgb(172, 168, 156)), renderer, w / 2, h * 0.635)
         drawMenuButtons(self, renderer)
     end
     if self.menuSub == "main" and self.lobbySub == "root" and math.sin(self.time * 0.9) > 0.86 then
@@ -1431,7 +1486,7 @@ function UiMod.handleMenuClick(self: any, x: number, y: number)
         self.dragSlider = ""; self.menuHoverId = ""
     elseif id == "restart_cp" then
         if self.netRole ~= "guest" then
-            OPS.resetGame(self, self.checkpointLevel >= 2 and not self.nightmare)
+            OPS.resetGame(self, self.checkpointLevel >= 2 and not (coop ~= nil and coop.noCheckpoints(self)) and not self.nightmare)
             if self.coopMode then OPS.sendHostSnapshot(self) end
         end
     elseif id == "quit_title" then

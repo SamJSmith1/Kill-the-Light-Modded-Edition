@@ -15,8 +15,12 @@
 --   keyboard  left/right arrows or Q / E yaw continuously, up/down arrows pitch
 --   mouse     1:1 mouse delta across the screen; holding against the outer ~24 pt
 --             window border continues turning smoothly for endless 360° rotation
+--   freecam   F4 toggle; WASD + mouse to fly/look, Space/Ctrl vertical, Shift fast, L bright
 
 type Vec3 = { x: number, y: number, z: number }
+type Text = any
+
+local Text: any = _G.Text
 
 -- material ids (drive the shading table)
 local MAT = {
@@ -29,6 +33,7 @@ local MAT = {
     item = 15.0,      -- puzzle item; flag 1..10 encodes kind/color
     hand = 16.0,      -- first-person hands, sleeves & tool metals
     glow = 17.0,      -- emissive thrown glowstick beacon
+    glitch = 19.0,
 }
 
 local PHASE = { menu = 0, play = 1, dead = 2, won = 3, paused = 4 }
@@ -36,11 +41,12 @@ local MSTATE = { patrol = 0, investigate = 1, hunt = 2, search = 3, peek = 4 }
 
 -- key codes exactly as `rive schema KeyboardInput` reports
 local KEY = {
-    a = 65, c = 67, d = 68, e = 69, f = 70, g = 71, h = 72, j = 74, l = 76, n = 78, q = 81, r = 82, s = 83, t = 84, w = 87, x = 88,
-    space = 32, enter = 257, tab = 258, kpEnter = 335, esc = 256, bs = 259, shiftL = 340, shiftR = 344,
+    a = 65, b = 66, c = 67, d = 68, e = 69, f = 70, g = 71, h = 72, j = 74, l = 76, m = 77, n = 78, q = 81, r = 82, s = 83, t = 84, w = 87, x = 88,
+    space = 32, enter = 257, tab = 258, kpEnter = 335, esc = 256, bs = 259, f4 = 293,
+    ctrlL = 341, shiftL = 340, ctrlR = 345, shiftR = 344,
     up = 265, down = 264, left = 263, right = 262,
-    k0 = 48, k1 = 49, k2 = 50, k3 = 51, k4 = 52, k5 = 53, k6 = 54, k7 = 55,
-    kp0 = 320, kp1 = 321, kp2 = 322, kp3 = 323, kp4 = 324, kp5 = 325, kp6 = 326, kp7 = 327,
+    k0 = 48, k1 = 49, k2 = 50, k3 = 51, k4 = 52, k5 = 53, k6 = 54, k7 = 55, k8 = 56,
+    kp0 = 320, kp1 = 321, kp2 = 322, kp3 = 323, kp4 = 324, kp5 = 325, kp6 = 326, kp7 = 327, kp8 = 328,
 }
 
 type Box = {
@@ -222,6 +228,8 @@ type Monster = {
     hospMoveSpeed: number?,
     limperBg: GPUBindGroup?,
     limperSkin: any?,
+    stuckRescue: number?,
+    lastRescuePos: Vec3?,
 }
 
 type Voice = { src: AudioSource?, snd: AudioSound?, vol: number, base: number }
@@ -252,6 +260,12 @@ type Game = {
     pos: Vec3,
     yaw: number,
     pitch: number,
+    -- Render-only camera state; never included in multiplayer snapshots.
+    freecamActive: boolean,
+    freecamPos: Vec3,
+    freecamYaw: number,
+    freecamPitch: number,
+    freecamBright: boolean,
     vel: Vec3,
     stamina: number,
     sprinting: boolean,
@@ -329,6 +343,14 @@ type Game = {
     checkpointLevel: number,
     cpDoorOpen: boolean,
     cpNoticeT: number,
+    secretEntityRolled: boolean,
+    secretEntitySpawned: boolean,
+    secretEventActive: boolean,
+    secretEventCrashed: boolean,
+    secretEventT: number,
+    secretEventAudioStarted: boolean,
+    secretGlitchSource: any,
+    secretGlitchPlayback: any,
     coopMode: boolean,
     builtCoopMap: boolean,
     cfg: any,
@@ -373,11 +395,15 @@ type Game = {
     uboBuf: GPUBuffer?,
     bindGroup: GPUBindGroup?,
     sceneLayout: GPUBindGroupLayout?,
+    glitchImg: any,
+    glitchBound: boolean,
     puddleSamp: GPUSampler?,
     puddleAlb: Image?,
     puddleNrm: Image?,
     puddleRgh: Image?,
     puddleBound: boolean,
+    medAlb: Image?,
+    medBound: boolean,
     pipeO: GPUPipeline?,
     pipeE: GPUPipeline?,
     pipeM: GPUPipeline?,
@@ -435,6 +461,10 @@ type Game = {
     partnerWorld: { Mat4 },
     partnerSkin: { Mat4 },
     devMode: boolean,
+    devGodMode: boolean,
+    devInfiniteResources: boolean,
+    devFreezeMonsters: boolean,
+    tDevKey: string,
     tDev: Text,
     hideDoorT: number,
     menuHoverId: string,
@@ -975,23 +1005,24 @@ function L3.showFloor(self: Game, fl: number, bz: number): boolean
     if self.cctvRenderFloor4 then
         return fl == 4 or ((fl == 3 or fl == 2) and bz >= (self.cfg.l3ExitPos and self.cfg.l3ExitPos.z - 12 or 90))
     end
+    local viewPos = if self.freecamActive then self.freecamPos else self.pos
     local splitZ = self.cfg.f2SplitZ
     local stairX = self.cfg.stairZoneXMin - 4.3
-    local hospNear = self.cfg.l3ExitPos ~= nil and self.pos.z >= (self.cfg.l3ExitPos.z - 16.0)
+    local hospNear = self.cfg.l3ExitPos ~= nil and viewPos.z >= (self.cfg.l3ExitPos.z - 16.0)
     if self.phase == PHASE.menu then
         return fl == 0 or fl == 1
     end
-    if hospNear and floorForY(self.pos.y) == 2 then
+    if hospNear and floorForY(viewPos.y) == 2 then
         return fl == 4 or ((fl == 3 or fl == 2) and bz >= self.cfg.l3ExitPos.z - 22.0)
     end
-    if self.pos.x >= stairX and self.pos.z < splitZ then
+    if viewPos.x >= stairX and viewPos.z < splitZ then
         return fl <= 2 or (fl == 3 and bz < splitZ + 15.0)
     end
-    local pFloor = floorForY(self.pos.y)
+    local pFloor = floorForY(viewPos.y)
     if pFloor == 1 then
         return fl == 0 or fl == 1
     end
-    if self.pos.z < splitZ then
+    if viewPos.z < splitZ then
         return fl == 0 or fl == 2 or (fl == 3 and bz < splitZ + 19.0)
     end
     return fl == 0 or fl == 3 or (fl == 2 and bz >= splitZ - 12.0) or (hospNear and fl == 4)
@@ -1429,7 +1460,7 @@ function L3.build(self: Game)
         for c = 0, 18 do
             local x, z = cellCenter(c, r)
             if L3.isOpenCell(self, c, r) then
-                if not (c == 12 and r == 9) then
+                if not (c == 12 and (r == 9 or r == 35)) then
                     addBox(self, x, fy - 0.04, z, CELL, 0.16, CELL, MAT.floor, 2, false, "", 3)
                     addBox(self, x, ceilY, z, CELL, 0.08, CELL, MAT.ceiling, 0, false, "", 3)
                 end
@@ -1901,7 +1932,7 @@ local MARGIN = 16                 -- off-screen cull margin (px)
 -- level has ~270 boxes; the far / behind / back-face / off-screen / fog
 -- culls keep the live count far below this, so the overflow drop never fires
 local VSTRIDE = 64                -- bytes/vertex: pos (vec4) + normal (vec4) + mat/flag (vec4)
-local VERT_MAX_O = 98304          -- opaque budget (Floors 1-4 + hospital clutter + viewmodels)
+local VERT_MAX_O = 393216         -- opaque budget (Floors 1-4 + high-detail 3D hospital props + viewmodels)
 local VERT_MAX_E = 2048           -- emissive budget
 local FX_MAX_VERTS = 4096         -- volumetric beam shafts, dust motes & pipe spray
 local FX_STRIDE = 32              -- bytes/vertex: pos_u (vec4) + misc (vec4)
@@ -3197,6 +3228,39 @@ end
 
 -- Action arm blending moved cleanly to Anim.evalActionArm(self) in anim_mod.luau
 
+local function addGlitchBillboard(self: Game, eye: Vec3, fwd: Vec3, right: Vec3)
+    if not self.secretEntitySpawned or self.phase ~= PHASE.play or self.hosp == nil then
+        return
+    end
+    local door = self.hosp.frontDoorPos
+    if door == nil or self.vertO + 6 > VERT_MAX_O then
+        return
+    end
+    local wobble = if self.secretEventActive then 0.07 else 0.025
+    local cx = door.x + 0.9 + math.sin(self.time * 37.0) * wobble
+    local cy = door.y + math.sin(self.time * 23.0) * wobble
+    local cz = door.z + math.cos(self.time * 29.0) * wobble
+    local rx, rz = right.x, right.z
+    local halfW, halfH = 0.92, 1.34
+    local points = {
+        {cx - rx * halfW, cy - halfH, cz - rz * halfW, 0, 1},
+        {cx + rx * halfW, cy - halfH, cz + rz * halfW, 1, 1},
+        {cx + rx * halfW, cy + halfH, cz + rz * halfW, 1, 0},
+        {cx - rx * halfW, cy + halfH, cz - rz * halfW, 0, 0},
+    }
+    local order = {1, 2, 3, 1, 3, 4}
+    local nx, ny, nz = -fwd.x, -fwd.y, -fwd.z
+    local base = self.vertO * VSTRIDE
+    for i = 1, 6 do
+        local p = points[order[i]]
+        local off = base + (i - 1) * VSTRIDE
+        Vector.xyz(p[1], p[2], p[3]):writeVec4(self.stageO, off, 0)
+        Vector.xyz(nx, ny, nz):writeVec4(self.stageO, off + 16, 0)
+        Vector.xyz(MAT.glitch, 0, p[4]):writeVec4(self.stageO, off + 32, p[5])
+    end
+    self.vertO += 6
+end
+
 -- render the whole 3D scene through the GPU pipeline: upload the world-space
 -- quads + the camera uniform, run one render pass (the hardware depth buffer
 -- resolves all the ordering), and composite the canvas over the artboard
@@ -3206,20 +3270,28 @@ local function drawScene(self: any, renderer: Renderer)
     local canvas, depthView = self.canvas, self.depthView
     local pipeO, pipeE = self.pipeO, self.pipeE
     local vbufO, vbufE = self.vbufO, self.vbufE
-    if not self.puddleBound and self.sceneLayout ~= nil and self.uboBuf ~= nil and self.puddleSamp ~= nil
-        and self.puddleAlb ~= nil and self.puddleNrm ~= nil and self.puddleRgh ~= nil
-        and self.puddleAlb.width > 0 and self.puddleNrm.width > 0 and self.puddleRgh.width > 0 then
+    local pOk = self.puddleAlb ~= nil and self.puddleNrm ~= nil and self.puddleRgh ~= nil
+        and self.puddleAlb.width > 0 and self.puddleNrm.width > 0 and self.puddleRgh.width > 0
+    local mOk = self.medAlb ~= nil and self.medAlb.width > 0
+    local gOk = self.glitchImg ~= nil and self.glitchImg.width > 0
+    if ((not self.puddleBound and pOk) or (not self.medBound and mOk) or (not self.glitchBound and gOk))
+        and self.sceneLayout ~= nil and self.uboBuf ~= nil and self.puddleSamp ~= nil then
+        local dv = self.dummyView :: any
         self.bindGroup = GPUBindGroup.new({
             layout = self.sceneLayout,
             ubos = {{slot = 0, buffer = self.uboBuf}},
             textures = {
-                {slot = 1, view = self.puddleAlb:view()},
-                {slot = 2, view = self.puddleNrm:view()},
-                {slot = 3, view = self.puddleRgh:view()},
+                {slot = 1, view = if pOk and self.puddleAlb ~= nil then self.puddleAlb:view() else dv},
+                {slot = 2, view = if pOk and self.puddleNrm ~= nil then self.puddleNrm:view() else dv},
+                {slot = 3, view = if pOk and self.puddleRgh ~= nil then self.puddleRgh:view() else dv},
+                {slot = 5, view = if mOk and self.medAlb ~= nil then self.medAlb:view() else dv},
+                {slot = 6, view = if gOk and self.glitchImg ~= nil then self.glitchImg:view() else dv},
             },
             samplers = {{slot = 4, sampler = self.puddleSamp}},
         })
-        self.puddleBound = true
+        if pOk then self.puddleBound = true end
+        if mOk then self.medBound = true end
+        if gOk then self.glitchBound = true end
     end
     local uboBuf, bindGroup, imgSampler = self.uboBuf, self.bindGroup, self.imgSampler
     if canvas == nil or depthView == nil or pipeO == nil or pipeE == nil
@@ -3306,6 +3378,22 @@ local function drawScene(self: any, renderer: Renderer)
         local fadeOut = 1 - clampN((self.deadT - 2.35) / 0.50, 0, 1)
         scareFlash = math.max(0.28, 0.80 - self.deadT * 0.22) * fadeOut
     end
+    if self.freecamActive then
+        eye = v3(self.freecamPos.x, self.freecamPos.y, self.freecamPos.z)
+        yaw, pitch = self.freecamYaw, self.freecamPitch
+        scareFlash = 0
+    end
+    if self.secretEventActive and self.hosp ~= nil then
+        local door = self.hosp.frontDoorPos
+        local shake = 0.07
+        eye = v3(door.x + 3.15 + math.sin(self.time * 47.0) * shake,
+            door.y + 0.06 + math.sin(self.time * 59.0) * shake,
+            door.z + math.cos(self.time * 43.0) * shake)
+        yaw = math.atan2(door.x + 0.9 - eye.x, door.z - eye.z) + math.sin(self.time * 53.0) * 0.035
+        pitch = math.atan2(door.y - eye.y, 2.25) + math.sin(self.time * 61.0) * 0.035
+        focal *= 1.0 + 0.12 * math.abs(math.sin(self.time * 31.0))
+        scareFlash = 0
+    end
     local fwd, right, up = camBasis(yaw, pitch)
 
     local flash = self.flashOn and (inWorld or (self.phase == PHASE.menu and self.menuSub == "character"))
@@ -3314,10 +3402,11 @@ local function drawScene(self: any, renderer: Renderer)
         flicker = (0.9 + 0.1 * math.sin(self.time * 31) + 0.06 * math.sin(self.time * 7.1)) * COOP.batteryFlicker(self)
     end
     local eyeGlow = if self.phase == PHASE.dead then 2.2 else 1.0
+    local cameraBrightness = if self.freecamActive and self.freecamBright then 3.0 else self.brightness
 
     -- the per-frame uniform (layout matches the U struct in scene.wgsl):
     -- three vec3 slots (16 B) + two vec4 slots, written through Vector
-    Vector.xyz(eye.x, eye.y, eye.z):writeVec4(uboStag, 0, self.brightness)
+    Vector.xyz(eye.x, eye.y, eye.z):writeVec4(uboStag, 0, cameraBrightness)
     Vector.xyz(fwd.x, fwd.y, fwd.z):writeVec4(uboStag, 16, 0)
     Vector.xyz(right.x, right.y, right.z):writeVec4(uboStag, 32, 0)
     Vector.xyz(up.x, up.y, up.z):writeVec4(uboStag, 48, 0)
@@ -3399,7 +3488,8 @@ local function drawScene(self: any, renderer: Renderer)
         Vector.xyz(0, 0, 0):writeVec4(uboStag, 352, 0)
         Vector.xyz(0, 0, 1):writeVec4(uboStag, 368, 0)
     end
-    Vector.xyz(f1EmAmt, p2HitDist, myHitDist):writeVec4(uboStag, 384, 0)
+    local glitchIntensity = if self.secretEventActive then 1.0 else 0.0
+    Vector.xyz(f1EmAmt, p2HitDist, myHitDist):writeVec4(uboStag, 384, glitchIntensity)
     HospMod.writeLightsUbo(self, uboStag, 400)
 
     -- Update 1 offscreen CCTV camera texture per frame when inside Hospital Wing (scene bindGroup stays free of CCTV targets)
@@ -3470,7 +3560,7 @@ local function drawScene(self: any, renderer: Renderer)
             gs.cctvRenderFloor4 = false
         end)
         -- Restore main camera uniform after offscreen CCTV pass
-        Vector.xyz(eye.x, eye.y, eye.z):writeVec4(uboStag, 0, self.brightness)
+        Vector.xyz(eye.x, eye.y, eye.z):writeVec4(uboStag, 0, cameraBrightness)
         Vector.xyz(fwd.x, fwd.y, fwd.z):writeVec4(uboStag, 16, 0)
         Vector.xyz(right.x, right.y, right.z):writeVec4(uboStag, 32, 0)
         Vector.xyz(up.x, up.y, up.z):writeVec4(uboStag, 48, 0)
@@ -3494,7 +3584,8 @@ local function drawScene(self: any, renderer: Renderer)
         addWorldItems(self, eye, fwd, right, up, w, h, focal)
         HospMod.emitWorldExtras(self, eye, fwd, right, up, w, h, focal)
     end
-    local usePlayerMesh = inWorld and not self.hidden
+    addGlitchBillboard(self, eye, fwd, right)
+    local usePlayerMesh = inWorld and not self.hidden and not self.freecamActive and not self.secretEventActive
         and self.pipeP ~= nil and self.playerVBuf ~= nil and self.playerIBuf ~= nil and self.playerIdxCount > 0
     if usePlayerMesh and self.playerUbo ~= nil then
         local pSy, pCy = math.sin(yaw), math.cos(yaw)
@@ -3536,7 +3627,7 @@ local function drawScene(self: any, renderer: Renderer)
         })
     end
     local benchHide = hiddenSpot ~= nil and hiddenSpot.kind == "bench"
-    local showArms = inWorld and (not self.hidden or benchHide) and not self.downed
+    local showArms = inWorld and (not self.hidden or benchHide) and not self.downed and not self.freecamActive and not self.secretEventActive
     local useArmsMesh = showArms
         and self.pipeP ~= nil and self.armsBG ~= nil and self.armsVBuf ~= nil and self.armsIBuf ~= nil
         and self.armsIdxCount > 0 and (self.flashRaise > 0.01 or self.itemRaise > 0.01
@@ -3554,8 +3645,10 @@ local function drawScene(self: any, renderer: Renderer)
         end
         self.armsUbo:write(self.armsUboStag, 0, 0, WRAITH_UBO_SIZE)
     end
-    addViewModel(self, eye, fwd, right, up, yaw)
-    local drawRemotes: { any } = COOP.prepareRemoteMeshes(self, Anim, emitGripTransformed, WRAITH_UBO_SIZE)
+    if not self.freecamActive then
+        addViewModel(self, eye, fwd, right, up, yaw)
+    end
+    local drawRemotes: { any } = COOP.prepareRemoteMeshes(self, Anim, emitGripTransformed, WRAITH_UBO_SIZE, eye, fwd)
     CoopMod.populatePreviewAndTags(self, Anim, drawRemotes, WRAITH_UBO_SIZE, FOGD, eye, fwd, right, up, focal, w, h)
     local useWraithMesh = self.pipeM ~= nil and self.wraithVBuf ~= nil and self.wraithIBuf ~= nil and self.wraithIdxCount > 0
     if useWraithMesh and self.wraithImg ~= nil and self.wraithImg.width > 0
@@ -3897,6 +3990,8 @@ local function buildGpu(self: any, context: Context): boolean
     local pAlb = context:image("puddleAlbedo")
     local pNrm = context:image("puddleNormal")
     local pRgh = context:image("puddleRough")
+    local mAlb = context:image("medAtlas")
+    local gAlb = context:image("glitchEntity")
     local dummyTex = GPUTexture.new({width = 1, height = 1, format = 'rgba8unorm'})
     local dummyView = dummyTex:view()
     self.sceneLayout = layout
@@ -3904,8 +3999,14 @@ local function buildGpu(self: any, context: Context): boolean
     self.puddleAlb = pAlb
     self.puddleNrm = pNrm
     self.puddleRgh = pRgh
+    self.medAlb = mAlb
+    self.glitchImg = gAlb
     local pReady = pAlb ~= nil and pNrm ~= nil and pRgh ~= nil and pAlb.width > 0 and pNrm.width > 0 and pRgh.width > 0
+    local mReady = mAlb ~= nil and mAlb.width > 0
+    local gReady = gAlb ~= nil and gAlb.width > 0
     self.puddleBound = pReady
+    self.medBound = mReady
+    self.glitchBound = gReady
     local cctvTargets: { any } = {}
     for ci = 1, 4 do
         local cCanv = context:gpuCanvas({ width = 256, height = 144 })
@@ -3927,6 +4028,8 @@ local function buildGpu(self: any, context: Context): boolean
             {slot = 1, view = if pReady and pAlb ~= nil then pAlb:view() else dummyView},
             {slot = 2, view = if pReady and pNrm ~= nil then pNrm:view() else dummyView},
             {slot = 3, view = if pReady and pRgh ~= nil then pRgh:view() else dummyView},
+            {slot = 5, view = if mReady and mAlb ~= nil then mAlb:view() else dummyView},
+            {slot = 6, view = if gReady and gAlb ~= nil then gAlb:view() else dummyView},
         },
         samplers = {{slot = 4, sampler = pSamp}},
     })
@@ -4026,7 +4129,7 @@ local function buildGpu(self: any, context: Context): boolean
     local wIdx = context:blob("wraithIdx")
     local wSkel = context:blob("wraithSkel")
     local wImg = context:image("wraithAlbedo")
-    if wVerts ~= nil and wIdx ~= nil and wSkel ~= nil and wImg ~= nil then
+    if wVerts ~= nil and wIdx ~= nil and wSkel ~= nil and wSkel.data ~= nil and wImg ~= nil then
         local wLayout = GPUBindGroupLayout.new({shader = shader, groupIndex = 1})
         local wVLayout: VertexBufferLayout = {
             stride = 64,
@@ -4060,23 +4163,23 @@ local function buildGpu(self: any, context: Context): boolean
         self.wraithWorld = world
         self.wraithSkin = skin
         local wCrawl = context:blob("wraithCrawl")
-        if wCrawl ~= nil then
+        if wCrawl ~= nil and wCrawl.data ~= nil then
             self.wraithCrawl = Anim.loadClip(wCrawl.data)
         end
         local wDragCrawl = context:blob("wraithDragCrawl")
-        if wDragCrawl ~= nil then
+        if wDragCrawl ~= nil and wDragCrawl.data ~= nil then
             self.wraithDragCrawl = Anim.loadClip(wDragCrawl.data)
         end
         local wRun = context:blob("wraithRun")
-        if wRun ~= nil then
+        if wRun ~= nil and wRun.data ~= nil then
             self.wraithRun = Anim.loadClip(wRun.data)
         end
         local wBite = context:blob("wraithBite")
-        if wBite ~= nil then
+        if wBite ~= nil and wBite.data ~= nil then
             self.wraithBite = Anim.loadClip(wBite.data)
         end
         local wLook = context:blob("wraithLook")
-        if wLook ~= nil then
+        if wLook ~= nil and wLook.data ~= nil then
             self.wraithLook = Anim.loadClip(wLook.data)
         end
         local wSamp = GPUSampler.new({min = 'linear', mag = 'linear', mipmap = 'nearest', wrapU = 'repeat', wrapV = 'repeat'})
@@ -4133,7 +4236,7 @@ local function buildGpu(self: any, context: Context): boolean
         local pIdx = context:blob("playerIdx")
         local pSkel = context:blob("playerSkel")
         local pImg = context:image("playerAlbedo")
-        if pVerts ~= nil and pIdx ~= nil and pSkel ~= nil and pImg ~= nil then
+        if pVerts ~= nil and pIdx ~= nil and pSkel ~= nil and pSkel.data ~= nil and pImg ~= nil then
             self.pipeP = GPUPipeline.new({
                 vertex = {module = shader, entryPoint = 'vsM'},
                 fragment = {module = shader, entryPoint = 'fsP'},
@@ -4155,11 +4258,11 @@ local function buildGpu(self: any, context: Context): boolean
             self.playerWorld = pWorld
             self.playerSkin = pSkin
             local pWalk = context:blob("playerWalk")
-            if pWalk ~= nil then
+            if pWalk ~= nil and pWalk.data ~= nil then
                 L3.playerWalk = Anim.loadClip(pWalk.data)
             end
             local pDying = context:blob("playerDying")
-            if pDying ~= nil then
+            if pDying ~= nil and pDying.data ~= nil then
                 L3.playerDying = Anim.loadClip(pDying.data)
             end
             Anim.evalPlayer(pBones, pWorld, pSkin, self.playerUboStag, L3.playerWalk :: AnimClip?, L3.playerWalkT, 0, 0, 0)
@@ -4239,6 +4342,19 @@ local function buildGpu(self: any, context: Context): boolean
     if compBlob ~= nil then
         COOP.loadComputerMesh(compBlob.data)
     end
+    for _, mp in {
+        { "med_stretcher", "medStretcher" },
+        { "med_mri",       "medMri" },
+        { "med_drip",      "medDrip" },
+        { "med_vitals1",   "medVitals1" },
+        { "med_vitals2",   "medVitals2" },
+        { "med_tower",     "medTower" },
+    } do
+        local mb = context:blob(mp[2])
+        if mb ~= nil then
+            HospMod.loadPropMesh(mp[1], mb.data)
+        end
+    end
 
     self.imgSampler = ImageSampler('clamp', 'clamp', 'bilinear')
     print(("GPU scene ready: %dx%d canvas, near 0.05m far %.0fm"):format(w, h, FARP))
@@ -4250,7 +4366,9 @@ local function newGame(): Game
         context = nil, font = nil,
         size = Vector.xy(1280, 720), scale = 1, time = 0,
         phase = PHASE.menu, deadT = 0, scareDist = 1.64, wonT = 0, winTime = 0, pauseT = 0,
-        pos = v3(4.5, 0, 13.5), yaw = 0, pitch = 0, vel = v3(0, 0, 0),
+        pos = v3(4.5, 0, 13.5), yaw = 0, pitch = 0,
+        freecamActive = false, freecamPos = v3(4.5, 1.6, 13.5), freecamYaw = 0, freecamPitch = 0, freecamBright = false,
+        vel = v3(0, 0, 0),
         stamina = 100, sprinting = false, flashOn = false, hidden = false, hiddenSlot = -1, seenEntering = false,
         noiseLevel = 0, lightExposure = 0, lightPos = v3(4.5, 0, 13.5),
         walkBobPhase = 0, walkBobAmp = 0,
@@ -4278,6 +4396,10 @@ local function newGame(): Game
         powerSurgeT = 0, grabT = 0, grabDur = 0.24, actLeftKind = "", actLeftT = 0, actLeftDur = 0.36,
         landDip = 0, landVel = 0, prevGroundY = 0, wasSprinting = false, stepShake = 0, stepShakeDir = 1,
         checkpointLevel = 1, cpDoorOpen = false, cpNoticeT = 0,
+        secretEntityRolled = false, secretEntitySpawned = false,
+        secretEventActive = false, secretEventCrashed = false, secretEventT = 0,
+        secretEventAudioStarted = false,
+        secretGlitchSource = nil, secretGlitchPlayback = nil,
         coopMode = false, builtCoopMap = false, cfg = COOP.makeCfg(false),
         lobbySub = "root", joinInput = "", netRole = "", netRoom = "", netStatus = "offline",
         netSeqOut = 0, netSeqIn = 0, netSendAcc = 0, netWarnT = 0, netWarnText = "",
@@ -4289,7 +4411,8 @@ local function newGame(): Game
         keys = {},
         canvas = nil, depthTex = nil, depthView = nil,
         vbufO = nil, vbufE = nil, uboBuf = nil, bindGroup = nil,
-        sceneLayout = nil, puddleSamp = nil, puddleAlb = nil, puddleNrm = nil, puddleRgh = nil, puddleBound = false,
+        sceneLayout = nil, puddleSamp = nil, puddleAlb = nil, puddleNrm = nil, puddleRgh = nil, puddleBound = false, medAlb = nil, medBound = false,
+        glitchImg = nil, glitchBound = false,
         pipeO = nil, pipeE = nil, pipeM = nil, pipeS = nil, pipeFX = nil,
         fxVBuf = nil, fxStag = buffer.create(FX_MAX_VERTS * FX_STRIDE), fxVerts = 0,
         shroudVBuf = nil, shroudStag = buffer.create(128),
@@ -4308,7 +4431,8 @@ local function newGame(): Game
         partnerVBuf = nil, partnerIBuf = nil, partnerIdxCount = 0,
         partnerUbo = nil, partnerUboStag = buffer.create(WRAITH_UBO_SIZE),
         partnerBG = nil, partnerWorld = {}, partnerSkin = {},
-        devMode = false, tDev = Text.new(), hideDoorT = 0, menuHoverId = "", hoverX = -1, hoverY = -1,
+        devMode = false, devGodMode = false, devInfiniteResources = false, devFreezeMonsters = false,
+        tDevKey = "", tDev = Text.new(), hideDoorT = 0, menuHoverId = "", hoverX = -1, hoverY = -1,
         flashRaise = 0, itemRaise = 0,
         viewMeshes = buildViewMeshes(),
         animPhase = 0, animHunch = 0.52, animStride = 0.58, animReach = 1.48, animTilt = 0.16, animFreq = 5.4, animCrawl = 1.0,
@@ -4364,6 +4488,16 @@ end
 
 -- begin (or restart) a run; keepCheckpoint restores unlocked level progression while resetting items to spawn
 local function resetGame(self: any, keepCheckpoint: boolean?)
+    if self.secretGlitchPlayback ~= nil then
+        self.secretGlitchPlayback:stop(0.08)
+        self.secretGlitchPlayback = nil
+    end
+    self.secretEntityRolled = false
+    self.secretEntitySpawned = false
+    self.secretEventActive = false
+    self.secretEventCrashed = false
+    self.secretEventT = 0
+    self.secretEventAudioStarted = false
     if COOP.noCheckpoints(self) then
         keepCheckpoint = false
     end
@@ -4375,17 +4509,19 @@ local function resetGame(self: any, keepCheckpoint: boolean?)
     self.battery = 100
     self.batteryOut = false
     self.lastStimPid = 1
+    if not keepCheckpoint or COOP.noCheckpoints(self) then
+        self.checkpointLevel = 1
+        self.cpDoorOpen = false
+    end
     COOP.rebuildMaze(self, self.coopMode)
     COOP.randomizeItems(self)
     COOP.onResetRun(self, keepCheckpoint == true)
     COOP.clearPathMemo()
     local cfg = self.cfg
     local myId = COOP.myId(self)
-    local offs = { { 0, 0 }, { 0, 0 }, { -1.1, 0.2 }, { 1.1, 0.2 } }
-    local off = offs[myId] or { 0, 0 }
-    local sp = if myId == 1 then cfg.spawn1 else (cfg.spawn2 or cfg.spawn1)
-    self.pos = v3(sp.x + off[1], sp.y, sp.z + off[2])
-    self.yaw = 0
+    local spX, spY, spZ, spYaw = COOP.checkpointSpawn(self, myId)
+    self.pos = v3(spX, spY, spZ)
+    self.yaw = spYaw
     self.pitch = 0
     self.vel = v3(0, 0, 0)
     self.stamina = 100
@@ -4397,7 +4533,7 @@ local function resetGame(self: any, keepCheckpoint: boolean?)
     self.seenEntering = false
     self.noiseLevel = 0
     self.lightExposure = 0
-    self.lightPos = v3(sp.x, sp.y, sp.z)
+    self.lightPos = v3(spX, spY, spZ)
     self.walkBobPhase = 0
     self.walkBobAmp = 0
     L3.playerWalkT = 0
@@ -4484,7 +4620,7 @@ local function resetGame(self: any, keepCheckpoint: boolean?)
     self.actLeftT = 0
     self.landDip = 0
     self.landVel = 0
-    self.prevGroundY = sp.y
+    self.prevGroundY = spY
     self.wasSprinting = false
     self.stepShake = 0
     self.heldItem = 0
@@ -4611,15 +4747,36 @@ local function resetGame(self: any, keepCheckpoint: boolean?)
     self.lastPointerX = nil
     self.lastPointerY = nil
     self.cpNoticeT = 0
-    if not keepCheckpoint then
-        self.checkpointLevel = 1
-        self.cpDoorOpen = false
-    elseif self.checkpointLevel >= 2 then
+    if keepCheckpoint and self.checkpointLevel >= 2 then
         L3.applyLevelUnlocks(self, self.checkpointLevel, self.cpDoorOpen)
     end
     L3.stepClosetDoors(self, 10)
 end
 
+local function devWarpToCheckpoint(self: any, level: number)
+    if not self.devMode or self.netRole == "guest" then return end
+    resetGame(self, false)
+    self.checkpointLevel = level
+    self.cpDoorOpen = level >= 2
+    if level >= 2 then
+        L3.applyLevelUnlocks(self, level, true)
+    end
+    local x, y, z, yaw = COOP.checkpointSpawn(self, COOP.myId(self))
+    self.pos = v3(x, y, z)
+    self.vel = v3(0, 0, 0)
+    self.yaw = yaw
+    self.pitch = 0
+    self.hidden = false
+    self.downed = false
+    self.secretEntityRolled = true
+    self.secretEntitySpawned = false
+    self.turnVel = 0
+    self.pitchVel = 0
+    self.lastPointerX = nil
+    self.lastPointerY = nil
+    if self.coopMode then COOP.sendHostSnapshot(self) end
+    L3.writeVm(self)
+end
 
 
 -- build the HUD text runs + the gradient overlay paints (needs the font)
@@ -4716,7 +4873,7 @@ local function buildHud(self: Game)
     })
     -- the flashlight pool: warm, additive, soft-edged (repositioned per frame)
     self.darkPaint = Paint.with({
-        color = Color.rgb(255, 220, 150), style = 'fill', blendMode = 'additive',
+        color = Color.rgb(255, 220, 150), style = 'fill', blendMode = ('additive' :: any),
         gradient = Gradient.radial(Vector.xy(0, 0), 1, {
             { position = 0.0, color = Color.rgba(255, 224, 160, 210) },
             { position = 0.7, color = Color.rgba(255, 210, 140, 90) },
@@ -5110,9 +5267,32 @@ function L3.stepClosetDoors(self: Game, dt: number)
     end
 end
 
+local function maybeRollSecretEntity(self: any): boolean
+    if self.netRole == "guest" or self.secretEntityRolled or self.checkpointLevel < 4 then
+        return false
+    end
+    self.secretEntityRolled = true
+    self.secretEntitySpawned = math.random() <= 0.05
+    if self.netRole == "host" then
+        COOP.sendHostSnapshot(self)
+    end
+    return true
+end
+
 local function updatePlayer(self: any, dt: number)
     if self.phase ~= PHASE.play and not COOP.inLobby(self) then
         return
+    end
+    if self.secretEventActive then
+        return
+    end
+    if self.secretEntitySpawned and not self.freecamActive and not self.hidden and not self.downed and self.hosp ~= nil then
+        local door = self.hosp.frontDoorPos
+        if floorForY(self.pos.y) == 1 and math.abs(self.pos.y - door.y) < 2.0
+            and dist2(self.pos.x, self.pos.z, door.x + 0.9, door.z) < 1.25 then
+            COOP.startSecretEvent(self)
+            return
+        end
     end
     if self.grabT > 0 then
         self.grabT = math.max(0, self.grabT - dt)
@@ -5129,6 +5309,14 @@ local function updatePlayer(self: any, dt: number)
     end
     if (self.reviveGraceT or 0) > 0 then
         self.reviveGraceT = math.max(0, self.reviveGraceT - dt)
+    end
+    if self.freecamActive then
+        self.vel.x, self.vel.z = 0, 0
+        self.sprinting = false
+        self.slowWalking = false
+        self.walkBobAmp = 0
+        updateVoice(self.sprint, 0, dt)
+        return
     end
     if self.downed then
         self.downT = (self.downT or 0) + dt
@@ -5308,6 +5496,11 @@ local NOISE_DECAY = 1.0           -- seconds to quiet back down when walking/sti
     end
 
     COOP.stepBattery(self, dt)
+    if self.devInfiniteResources then
+        self.battery = 100
+        self.batteryOut = false
+        self.stamina = 100
+    end
 
     if self.netRole ~= "guest" then
         -- Floor hazards, partner wading audio, and shared exit check across all connected players (1..4)
@@ -5491,19 +5684,18 @@ local function moveMonster(self: Game, dir: number, speed: number, dt: number, c
     end
     local moved = dist2(px, pz, nx, nz)
     local aheadClear = segmentBlocked(self, nx, nz,
-        nx + math.cos(dir) * 0.9, nz + math.sin(dir) * 0.9, MON_R - 0.05, self.mpos.y) == nil
-    if aheadClear or (speed > 0 and moved > speed * dt * 0.70) then
+        nx + math.cos(dir) * 0.9, nz + math.sin(dir) * 0.9, MON_R, self.mpos.y) == nil
+    if aheadClear and (speed <= 0 or moved > speed * dt * 0.55) then
         self.mStuckT = 0
         self.mangle = lerp(self.mangle, 0, 1 - math.exp(-8 * dt))
     elseif speed > 0 and moved < speed * dt * 0.55 then
-        -- Snagged on an edge or closed dynamic door: bounded lateral slide (±75° max so it never turns 135° backwards)
         self.mStuckT += dt
         if self.mStuckT > 0.75 then
             self.mStuckT = 0
             self.mangle = 0
-        elseif self.mStuckT > 0.22 then
-            local hR = segmentBlocked(self, px, pz, px + math.cos(dir + 0.70) * 1.1, pz + math.sin(dir + 0.70) * 1.1, MON_R - 0.05, self.mpos.y)
-            local hL = segmentBlocked(self, px, pz, px + math.cos(dir - 0.70) * 1.1, pz + math.sin(dir - 0.70) * 1.1, MON_R - 0.05, self.mpos.y)
+        elseif self.mStuckT > 0.18 then
+            local hR = segmentBlocked(self, px, pz, px + math.cos(dir + 0.70) * 1.1, pz + math.sin(dir + 0.70) * 1.1, MON_R, self.mpos.y)
+            local hL = segmentBlocked(self, px, pz, px + math.cos(dir - 0.70) * 1.1, pz + math.sin(dir - 0.70) * 1.1, MON_R, self.mpos.y)
             local dirSign = if hR == nil then 1 elseif hL == nil then -1 elseif hR >= hL then 1 else -1
             self.mangle = clampN(self.mangle + dirSign * math.rad(35), -math.rad(75), math.rad(75))
         end
@@ -5576,6 +5768,10 @@ end
 
 local function triggerDeath(self: Game, idxOpt: number?, victimOpt: number?)
     local victim = victimOpt or 1
+    if self.devGodMode and victim == 1 then
+        self.reviveGraceT = math.max(self.reviveGraceT, 0.8)
+        return
+    end
     if self.coopMode and COOP.isPlayerDowned(self, victim) then
         return
     end
@@ -5641,6 +5837,7 @@ function L3.updateSingleMonster(self: Game, dt: number, m: Monster, idx: number)
     if m.pos.y < -5.0 or m.hospNeutralized then
         return
     end
+    self.activeMonHospKind = m.hospKind or 0
     if m.hospBayWait then
         -- Wait hunched/pacing visibly inside the breached Containment Bay behind the broken floor-to-ceiling window
         m.state = MSTATE.patrol
@@ -5878,7 +6075,7 @@ function L3.updateSingleMonster(self: Game, dt: number, m: Monster, idx: number)
             setMonsterState(self, MSTATE.search)
         else
             local sx, sz
-            if td < 6.5 and tSame and segmentBlocked(self, self.mpos.x, self.mpos.z, self.mtarget.x, self.mtarget.z, MON_R * 0.70, self.mpos.y) == nil then
+            if td < 6.5 and tSame and segmentBlocked(self, self.mpos.x, self.mpos.z, self.mtarget.x, self.mtarget.z, MON_R, self.mpos.y) == nil then
                 sx, sz = steerAroundProps(self, self.mpos.x, self.mpos.z, self.mtarget.x, self.mtarget.z, self.mpos.y)
             else
                 sx, sz = nextMazeStep(self, self.mpos.x, self.mpos.y, self.mpos.z, self.mtarget.x, self.mtarget.y, self.mtarget.z)
@@ -6031,19 +6228,33 @@ function L3.updateSingleMonster(self: Game, dt: number, m: Monster, idx: number)
             or math.abs(self.mpos.y - self.mProgPos.y) > 0.45 then
             self.mProgPos = v3(self.mpos.x, self.mpos.y, self.mpos.z)
             self.mNoProgT = 0
+            if m.lastRescuePos ~= nil and dist2(self.mpos.x, self.mpos.z, m.lastRescuePos.x, m.lastRescuePos.z) > 1.8 then
+                m.stuckRescue = 0
+            end
         else
             self.mNoProgT += dt
-            local noProgLimit = if m.hospKind == HospMod.KIND.crawler then 3.4 else 1.35
+            local noProgLimit = if m.hospKind == HospMod.KIND.crawler then 3.2 else 1.25
             if self.mNoProgT > noProgLimit then
+                COOP.clearPathMemoFor(m.id)
+                local sameSpot = m.lastRescuePos ~= nil and dist2(self.mpos.x, self.mpos.z, m.lastRescuePos.x, m.lastRescuePos.z) < 1.15
+                m.stuckRescue = if sameSpot then ((m.stuckRescue or 0) + 1) else 1
+                m.lastRescuePos = v3(self.mpos.x, self.mpos.y, self.mpos.z)
+                if (m.stuckRescue or 0) >= 2 then
+                    local nx, nz = COOP.nudgeToOpenNav(self, self.mpos.x, self.mpos.y, self.mpos.z, (m.hospKind or 0) == 2)
+                    if dist2(nx, nz, self.mpos.x, self.mpos.z) > 0.08 then
+                        self.mpos.x, self.mpos.z = collide(self, nx, nz, MON_R, self.mpos.y)
+                    elseif m.hospHome ~= nil then
+                        self.mpos.x, self.mpos.z = m.hospHome.x, m.hospHome.z
+                    end
+                    m.stuckRescue = 0
+                end
                 self.mangle = 0
                 self.mStuckT = 0
                 self.mNoProgT = 0
                 self.mProgPos = v3(self.mpos.x, self.mpos.y, self.mpos.z)
-                if self.mstate == MSTATE.patrol then
-                    self.mtarget = pickWaypoint(self, 6.0, m.id)
-                    self.mstateT = 0
-                elseif self.mstate == MSTATE.search or self.mstate == MSTATE.investigate
-                    or (self.mstate == MSTATE.hunt and lightRate == 0 and not hearingFast) then
+                if self.mstate == MSTATE.patrol or (m.stuckRescue == 0 and self.mstate ~= MSTATE.peek) then
+                    setMonsterState(self, MSTATE.patrol, pickWaypoint(self, 6.0, m.id))
+                elseif self.mstate == MSTATE.search or self.mstate == MSTATE.investigate or self.mstate == MSTATE.hunt then
                     m.listenMax = 3.2
                     setMonsterState(self, MSTATE.patrol, pickWaypoint(self, 9.0, m.id))
                 end
@@ -6290,7 +6501,7 @@ local function flipBreaker(self: Game, br: Breaker)
         self.powerSurgeT = 2.2
         self.netWarnText = "POWER SURGE — LIGHTS ON (FREEZE OR HIDE!)"
         self.netWarnT = 4.2
-        if not self.nightmare and self.checkpointLevel < 2 then
+        if not COOP.noCheckpoints(self) and self.checkpointLevel < 2 then
             self.checkpointLevel = 2
             self.cpNoticeT = 3.2
         end
@@ -6696,6 +6907,7 @@ L3.drawMenu = UiMod.drawMenu
 L3.drawDead = UiMod.drawDead
 L3.drawWon = UiMod.drawWon
 L3.drawPaused = UiMod.drawPaused
+local freecamIndicatorPaint = Paint.with({ color = Color.rgba(0, 0, 0, 180), style = 'fill' })
 
 
 
@@ -6825,6 +7037,55 @@ function L3.applyLookDelta(self: Game, dx: number, dy: number, maxDelta: number)
     clampHiddenLook(self)
 end
 
+function L3.applyFreecamLookDelta(self: Game, dx: number, dy: number, maxDelta: number)
+    local sens = L3.LOOK_SENS * self.sensMult
+    local inv = if self.invertY then -1 else 1
+    self.freecamYaw += clampN(dx, -maxDelta, maxDelta) * sens
+    self.freecamPitch = clampN(self.freecamPitch - clampN(dy, -maxDelta, maxDelta) * sens * inv, -1.55, 1.55)
+end
+
+function L3.toggleFreecam(self: any)
+    if self.freecamActive then
+        self.freecamActive = false
+        self.freecamBright = false
+    elseif self.phase == PHASE.play and not self.downed then
+        self.freecamActive = true
+        self.freecamPos = v3(self.pos.x, self.pos.y + 1.6, self.pos.z)
+        self.freecamYaw = self.yaw
+        self.freecamPitch = self.pitch
+        self.freecamBright = false
+    else
+        return
+    end
+    self.keys = {}
+    self.vel.x, self.vel.z = 0, 0
+    self.sprinting = false
+    self.slowWalking = false
+    self.lastPointerX, self.lastPointerY = nil, nil
+    local dx, dy = self.vmLookDX, self.vmLookDY
+    if dx ~= nil then dx.value = 0 end
+    if dy ~= nil then dy.value = 0 end
+end
+
+local function stepFreecam(self: Game, dt: number)
+    local forward, right = camBasis(self.freecamYaw, self.freecamPitch)
+    local mx, my, mz = 0, 0, 0
+    if self.keys[KEY.w] then mx += forward.x; my += forward.y; mz += forward.z end
+    if self.keys[KEY.s] then mx -= forward.x; my -= forward.y; mz -= forward.z end
+    if self.keys[KEY.d] then mx += right.x; mz += right.z end
+    if self.keys[KEY.a] then mx -= right.x; mz -= right.z end
+    if self.keys[KEY.space] then my += 1 end
+    if self.keys[KEY.ctrlL] or self.keys[KEY.ctrlR] then my -= 1 end
+    local magnitude = math.sqrt(mx * mx + my * my + mz * mz)
+    if magnitude <= 0 then
+        return
+    end
+    local speed = 8.0 * (if self.keys[KEY.shiftL] or self.keys[KEY.shiftR] then 3.0 else 1.0)
+    self.freecamPos.x += mx / magnitude * speed * dt
+    self.freecamPos.y += my / magnitude * speed * dt
+    self.freecamPos.z += mz / magnitude * speed * dt
+end
+
 function L3.applyPointerLockLook(self: Game)
     local ldx, ldy = self.vmLookDX, self.vmLookDY
     if ldx ~= nil and ldy ~= nil then
@@ -6832,7 +7093,9 @@ function L3.applyPointerLockLook(self: Game)
         if dx ~= 0 or dy ~= 0 then
             ldx.value = 0
             ldy.value = 0
-            if self.phase == PHASE.play or COOP.inLobby(self) then
+            if self.freecamActive then
+                L3.applyFreecamLookDelta(self, dx, dy, 240)
+            elseif self.phase == PHASE.play or COOP.inLobby(self) then
                 L3.applyLookDelta(self, dx, dy, 240)
             end
         end
@@ -6914,7 +7177,48 @@ function L3.advance(self: any, seconds: number): boolean
     self.time += seconds
     L3.masterVol = self.masterVol
     COOP.tickNet(self, dt)
+    if self.freecamActive and self.phase ~= PHASE.play then
+        L3.toggleFreecam(self)
+    end
     COOP.stepVoice(self, dt)
+    if self.secretEventActive then
+        if not self.secretEventAudioStarted then
+            self.secretEventAudioStarted = true
+            if self.secretGlitchSource ~= nil then
+                self.secretGlitchPlayback = Audio.play(self.secretGlitchSource)
+                if self.secretGlitchPlayback ~= nil then
+                    self.secretGlitchPlayback.volume = 0.82 * self.masterVol
+                end
+            end
+        end
+        self.secretEventT += dt
+        if self.secretEventT >= 4.5 then
+            self.secretEventCrashed = true
+            if self.secretGlitchPlayback ~= nil then
+                self.secretGlitchPlayback:stop(0.08)
+                self.secretGlitchPlayback = nil
+            end
+        end
+        if self.secretEventT >= 6.5 and self.netRole ~= "guest" then
+            self.phase = PHASE.menu
+            self.menuSub = "main"
+            self.lobbySub = "root"
+            self.secretEventActive = false
+            self.secretEventCrashed = false
+            self.secretEventT = 0
+            self.secretEventAudioStarted = false
+            self.keys = {}
+            self.lastPointerX, self.lastPointerY = nil, nil
+            if self.netRole == "host" then
+                COOP.sendHostSnapshot(self)
+            end
+        end
+        L3.writeVm(self)
+        if self.context ~= nil then
+            self.context:markNeedsUpdate()
+        end
+        return true
+    end
     if self.phase == PHASE.paused then
         self.pauseT += dt
         updateLoops(self, dt)
@@ -6930,16 +7234,24 @@ function L3.advance(self: any, seconds: number): boolean
             if L3.suppressT == 0 then self.suppressLeftClick = false end
         end
         local rc = self.vmRightClick
-        if rc ~= nil and rc.value ~= self.lastRightClick then
+        if self.freecamActive then
+            if rc ~= nil then self.lastRightClick = rc.value end
+        elseif rc ~= nil and rc.value ~= self.lastRightClick then
             self.lastRightClick = rc.value
             self.suppressLeftClick = true
             L3.suppressT = 0.12
             COOP.pickupOrPrompt(self, true)
         end
+        if self.freecamActive then
+            stepFreecam(self, dt)
+        end
         updatePlayer(self, dt)
+        maybeRollSecretEntity(self)
         if self.netRole ~= "guest" then
             COOP.stepDualSwitches(self, dt)
-            updateMonster(self, dt)
+            if not self.devFreezeMonsters then
+                updateMonster(self, dt)
+            end
         else
             for _, m in self.monsters do
                 if m.pos.y > -5.0 then
@@ -7052,8 +7364,15 @@ function L3.resize(self: Game, size: Vector, scale: number)
 end
 
 function L3.draw(self: Game, renderer: Renderer)
-    if self.phase == PHASE.play then
+    if self.secretEventActive then
+        UiMod.drawSecretEvent(self, renderer)
+    elseif self.phase == PHASE.play then
         L3.drawPlay(self, renderer)
+        if self.freecamActive then
+            rect(self.rect, 16, 16, 164, 30)
+            renderer:drawPath(self.rect, freecamIndicatorPaint)
+            drawTextLeft(makeText(self, "Freecam Enabled", 18, Color.rgb(135, 235, 155)), renderer, 24, 21)
+        end
     elseif self.phase == PHASE.paused then
         L3.drawPaused(self, renderer)
     elseif self.phase == PHASE.menu then
@@ -7075,6 +7394,19 @@ function L3.keyboardEvent(self: any, event: KeyboardEvent): boolean
     if event.phase ~= "down" then
         return true
     end
+    if self.secretEventActive then
+        return true
+    end
+    if key == KEY.f4 then
+        L3.toggleFreecam(self)
+        return true
+    end
+    if self.freecamActive then
+        if key == KEY.l then
+            self.freecamBright = not self.freecamBright
+        end
+        return true
+    end
     if self.phase == PHASE.paused then
         if key == KEY.esc then
             if self.pauseSub ~= "main" then
@@ -7089,7 +7421,7 @@ function L3.keyboardEvent(self: any, event: KeyboardEvent): boolean
             L3.resumeGame(self)
             L3.writeVm(self)
         elseif key == KEY.r and self.netRole ~= "guest" and self.pauseSub == "main" then
-            resetGame(self, self.checkpointLevel >= 2 and not self.nightmare)
+            resetGame(self, self.checkpointLevel >= 2 and not COOP.noCheckpoints(self))
             if self.coopMode then COOP.sendHostSnapshot(self) end
             L3.writeVm(self)
         end
@@ -7098,7 +7430,7 @@ function L3.keyboardEvent(self: any, event: KeyboardEvent): boolean
     if self.phase == PHASE.dead then
         if self.netRole ~= "guest" then
             if key == KEY.space or key == KEY.enter or key == KEY.kpEnter then
-                resetGame(self, true)
+                resetGame(self, self.checkpointLevel >= 2 and not COOP.noCheckpoints(self))
                 if self.coopMode then COOP.sendHostSnapshot(self) end
             elseif key == KEY.r then
                 resetGame(self, false)
@@ -7126,6 +7458,66 @@ function L3.keyboardEvent(self: any, event: KeyboardEvent): boolean
         L3.pauseGame(self)
         L3.writeVm(self)
         return true
+    end
+    if self.devMode and self.netRole ~= "guest" then
+        if key == KEY.k1 or key == KEY.k2 or key == KEY.k3 or key == KEY.k4 then
+            devWarpToCheckpoint(self, key - KEY.k0)
+            return true
+        elseif key == KEY.n then
+            devWarpToCheckpoint(self, if self.checkpointLevel >= 4 then 1 else self.checkpointLevel + 1)
+            return true
+        elseif key == KEY.k5 then
+            devWarpToCheckpoint(self, 4)
+            HospMod.adminSetTestStage(self, "cure")
+            if self.coopMode then COOP.sendHostSnapshot(self) end
+            L3.writeVm(self)
+            return true
+        elseif key == KEY.k6 then
+            devWarpToCheckpoint(self, 4)
+            HospMod.adminSetTestStage(self, "security")
+            local h = self.hosp
+            if h ~= nil then
+                self.pos = v3(h.secDoorPos.x, FLOOR_H, h.secDoorPos.z - 2.8)
+                self.yaw = 0
+            end
+            if self.coopMode then COOP.sendHostSnapshot(self) end
+            L3.writeVm(self)
+            return true
+        elseif key == KEY.k7 then
+            devWarpToCheckpoint(self, 1)
+            HospMod.adminSetTestStage(self, "exit")
+            local h = self.hosp
+            if h ~= nil then
+                self.pos = v3(h.frontDoorPos.x + 2.0, FLOOR_H, h.frontDoorPos.z)
+                self.yaw = -math.pi * 0.5
+            end
+            if self.coopMode then COOP.sendHostSnapshot(self) end
+            L3.writeVm(self)
+            return true
+        elseif key == KEY.k8 then
+            devWarpToCheckpoint(self, 4)
+            self.secretEntityRolled = true
+            self.secretEntitySpawned = true
+            COOP.startSecretEvent(self)
+            if self.coopMode then COOP.sendHostSnapshot(self) end
+            L3.writeVm(self)
+            return true
+        elseif key == KEY.h then
+            self.devGodMode = not self.devGodMode
+            self.netWarnText = "ADMIN INVULNERABILITY " .. (if self.devGodMode then "ON" else "OFF")
+            self.netWarnT = 1.5
+            return true
+        elseif key == KEY.b then
+            self.devInfiniteResources = not self.devInfiniteResources
+            self.netWarnText = "ADMIN INFINITE RESOURCES " .. (if self.devInfiniteResources then "ON" else "OFF")
+            self.netWarnT = 1.5
+            return true
+        elseif key == KEY.m then
+            self.devFreezeMonsters = not self.devFreezeMonsters
+            self.netWarnText = "ADMIN MONSTER FREEZE " .. (if self.devFreezeMonsters then "ON" else "OFF")
+            self.netWarnT = 1.5
+            return true
+        end
     end
     if self.downed then
         return true
@@ -7155,6 +7547,23 @@ end
 
 
 function L3.pointerMove(self: any, event: PointerEvent)
+    if self.secretEventActive then
+        self.lastPointerX, self.lastPointerY = nil, nil
+        return
+    end
+    if self.freecamActive then
+        if self.vmPtrLock ~= nil and self.vmPtrLock.value == true then
+            self.lastPointerX, self.lastPointerY = nil, nil
+            return
+        end
+        local lx, ly = self.lastPointerX, self.lastPointerY
+        local px, py = event.position.x, event.position.y
+        self.lastPointerX, self.lastPointerY = px, py
+        if lx ~= nil and ly ~= nil then
+            L3.applyFreecamLookDelta(self, px - lx, py - ly, 120)
+        end
+        return
+    end
     if (self.phase == PHASE.menu or self.phase == PHASE.paused) and not COOP.inLobby(self) then
         local x, y = event.position.x, event.position.y
         self.hoverX, self.hoverY = x, y
@@ -7229,6 +7638,14 @@ function L3.pointerUp(self: Game, event: PointerEvent)
 end
 
 function L3.pointerDown(self: any, event: PointerEvent)
+    if self.secretEventActive then
+        event:hit()
+        return
+    end
+    if self.freecamActive then
+        event:hit()
+        return
+    end
     if COOP.inLobby(self) then
         event:hit()
         local x, y = event.position.x, event.position.y
@@ -7281,7 +7698,7 @@ end
 
 function L3.init(self: Game, context: Context): boolean
     self.context = context
-    self.font = context:font("vt323")
+    self.font = (context :: any):font("vt323")
     if #self.boxes == 0 then
         buildMaze(self)
     end
@@ -7297,6 +7714,7 @@ function L3.init(self: Game, context: Context): boolean
     self.stepPatrol.src = context:audio("monStepPatrol")
     self.stepFast.src = context:audio("monStepFast")
     self.patrolSrc = context:audio("monPatrol")
+    self.secretGlitchSource = context:audio("glitchSignal")
     L3.wadeVoice.src = context:audio("waterWade")
     L3.pianoVoice.src = context:audio("titlePiano")
     if self.canvas == nil then

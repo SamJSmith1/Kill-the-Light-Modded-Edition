@@ -34,7 +34,7 @@ struct U {
     secLights: array<vec4<f32>, 4>, // 288 (sx, sy, sz, seed) x 4 flickering wall security lights
     p2Eye: vec4<f32>,               // 352 (x, y, z, flashOn) partner light origin
     p2Fwd: vec4<f32>,               // 368 (dx, dy, dz, flicker) partner beam dir
-    fxMeta: vec4<f32>,              // 384 (f1EmergencyAmt, p2HitDist, myHitDist, 0)
+    fxMeta: vec4<f32>,              // 384 (f1EmergencyAmt, p2HitDist, myHitDist, glitch)
     hospLights: array<vec4<f32>, 8>,// 400 (hx, hy, hz, intensity) x 8 flickering hospital ceiling fixtures
 };
 
@@ -43,6 +43,8 @@ struct U {
 @group(0) @binding(2) var pTexNormal: texture_2d<f32>;
 @group(0) @binding(3) var pTexRough: texture_2d<f32>;
 @group(0) @binding(4) var pSamp: sampler;
+@group(0) @binding(5) var medTexAlbedo: texture_2d<f32>;
+@group(0) @binding(6) var glitchTex: texture_2d<f32>;
 
 // material ids — must match MAT in game.luau
 const M_FLOOR = 0;
@@ -60,9 +62,11 @@ const M_EYES = 14;  // the thing's eyes
 const M_ITEM = 15;  // pickup tools, keys & hardware details
 const M_HAND = 16;  // first-person hands, sleeves & tool metals
 const M_GLOW = 17;  // thrown glowsticks & active neon beacons
+const M_PROP = 18;  // baked RGB static 3D medical props
+const M_GLITCH = 19;
 
 // base albedo per material (matches MATCOLOR in game.luau)
-const ALBEDO = array<vec3<f32>, 18>(
+const ALBEDO = array<vec3<f32>, 20>(
     vec3<f32>(0.30, 0.26, 0.21),   // 0  damp carpet
     vec3<f32>(0.62, 0.50, 0.26),   // 1  yellow wallpaper
     vec3<f32>(0.42, 0.42, 0.40),   // 2  dropped ceiling
@@ -81,6 +85,8 @@ const ALBEDO = array<vec3<f32>, 18>(
     vec3<f32>(0.85, 0.85, 0.85),   // 15 pickup items / keys / hardware
     vec3<f32>(0.85, 0.85, 0.85),   // 16 hands, sleeves & tool metals
     vec3<f32>(0.28, 0.98, 0.44),   // 17 glowstick emerald base
+    vec3<f32>(1.00, 1.00, 1.00),   // 18 baked RGB props (color passed via mf.zw + mf.y)
+    vec3<f32>(1.00, 1.00, 1.00),   // 19 emissive glitch billboard
 );
 
 // per-material ambient multiplier (matches MATAmb in game.luau)
@@ -130,6 +136,12 @@ fn vs(i: VIn) -> VOut {
     let xc = dot(rel, u.right.xyz);
     let yc = dot(rel, u.up.xyz);
     o.pos = vec4<f32>(xc * (2.0 * u.p0.x / u.p0.y), yc * (2.0 * u.p0.x / u.p0.z), PNA * zc + PNB, zc);
+    if (u.fxMeta.w > 0.001) {
+        let row = floor(yc * 19.0 + u.p0.w * 31.0);
+        let tear = sin(row * 12.9898 + u.p0.w * 73.1) * 0.045 * u.fxMeta.w;
+        o.pos.x += tear * zc;
+        o.pos.y += sin(row * 4.7 + u.p0.w * 91.0) * 0.006 * u.fxMeta.w * zc;
+    }
     o.wp = i.pos.xyz;
     o.normal = i.normal.xyz;
     o.mat = i.mf.x;
@@ -737,6 +749,15 @@ fn evalSurface(mi: i32, flag: f32, wp: vec3<f32>, n: vec3<f32>, luv: vec2<f32>, 
         return out;
     }
 
+    if (mi == M_PROP) {
+        let em = select(0.0, 1.0, flag >= 0.5);
+        out.tint = textureSampleLevel(medTexAlbedo, pSamp, luv, 0.0).rgb * 0.58;
+        out.specPow = 20.0;
+        out.specAmp = 0.05;
+        out.emissive = out.tint * (0.45 * em);
+        return out;
+    }
+
     return out;
 }
 
@@ -859,7 +880,24 @@ fn evalFloor1Emergency(wp: vec3<f32>, n: vec3<f32>, twoSided: bool) -> vec3<f32>
 
 @fragment
 fn fsO(v: VOut) -> @location(0) vec4<f32> {
-    let mi = i32(clamp(v.mat, 0.0, 17.0));
+    let mi = i32(clamp(v.mat, 0.0, 19.0));
+    if (mi == M_GLITCH) {
+        let intensity = clamp(u.fxMeta.w, 0.0, 1.0);
+        let row = floor(v.uv.y * 64.0 + u.p0.w * 38.0);
+        let rowHash = hash01(row * 3.17 + floor(u.p0.w * 54.0));
+        let shift = (rowHash - 0.5) * 0.06 * intensity;
+        let uv = vec2<f32>(fract(v.uv.x + shift), fract(v.uv.y + sin(u.p0.w * 19.0 + v.uv.x * 23.0) * 0.008 * intensity));
+        let base = textureSampleLevel(glitchTex, pSamp, uv, 0.0);
+        if (base.a < 0.05) { discard; }
+        let red = textureSampleLevel(glitchTex, pSamp, uv + vec2<f32>(0.018 * intensity, 0.0), 0.0).r;
+        let blue = textureSampleLevel(glitchTex, pSamp, uv - vec2<f32>(0.018 * intensity, 0.0), 0.0).b;
+        var rgb = vec3<f32>(red, base.g, blue);
+        if (intensity > 0.0 && rowHash > 0.88) {
+            rgb = vec3<f32>(1.0) - rgb;
+        }
+        let pulse = 0.86 + 0.14 * sin(u.p0.w * 34.0 + row * 0.7);
+        return vec4<f32>(rgb * pulse, 1.0);
+    }
     let dvec = v.wp - u.eye.xyz;
     let d = max(length(dvec), 0.01);
     let L = dvec / d;
@@ -953,7 +991,7 @@ fn fsO(v: VOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fsE(v: VOut) -> @location(0) vec4<f32> {
-    let mi = i32(clamp(v.mat, 0.0, 17.0));
+    let mi = i32(clamp(v.mat, 0.0, 18.0));
     let d = max(length(v.wp - u.eye.xyz), 0.01);
     var c = vec3<f32>(0.0);
     if (mi >= M_LED && mi < M_SIGN) {
