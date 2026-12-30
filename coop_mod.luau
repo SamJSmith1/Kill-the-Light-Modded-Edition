@@ -358,7 +358,7 @@ local function safePlayerName(raw: string?, fallback: string): string
 end
 
 CoopMod.sanitizeName = safePlayerName
-local ADMIN_PLAYER_NAME = "SYSOP_0X7F3A"
+local ADMIN_PLAYER_NAME = "SYSOP0X7F3A"
 
 local function syncAdminMode(self: any)
     self.devMode = CoopMod.playerName == ADMIN_PLAYER_NAME
